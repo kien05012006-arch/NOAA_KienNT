@@ -3,13 +3,15 @@
 """
 Unit and Integration Tests for NOAA Teleconnections Pipeline
 ============================================================
-Tests fixed-width ENSO parsing (including glued negative SSTA values),
-temporal continuity checks, NOAA sentinel rejection, Wednesday validation,
-and Silver-to-Gold rolling window & Tuesday alignment rules.
+Tests backward calendar range derivation, LF normalization, fixed-width ENSO
+parsing (including glued negative SSTA values), temporal continuity & boundary
+checks, NOAA sentinel rejection, Wednesday validation, and Silver-to-Gold
+rolling window & Tuesday alignment rules.
 """
 
 from __future__ import annotations
 
+import datetime
 import sys
 import tempfile
 import unittest
@@ -20,11 +22,49 @@ import pandas as pd
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent.parent
+sys.path.insert(0, str(REPO_ROOT / "bronze" / "scripts"))
 sys.path.insert(0, str(SCRIPT_DIR))
 sys.path.insert(0, str(REPO_ROOT / "gold" / "scripts"))
 
-from noaa_bronze_to_silver import read_daily_csv, read_enso_for, validate_table
+from crawl_noaa_cpc import derive_ranges_from_calendar, filter_daily, filter_enso
+from noaa_bronze_to_silver import (
+    derive_expected_bounds,
+    read_daily_csv,
+    read_enso_for,
+    validate_table,
+)
 from noaa_silver_to_gold import build_gold
+
+
+class TestBronzeRangeAndNormalization(unittest.TestCase):
+    def test_derive_ranges_matches_report_scope(self):
+        """For USDM 2020-01-07..2022-06-28: daily=2020-01-01..2022-06-28 (910d), ENSO=2019-10-23..2022-06-29 (141w)."""
+        d_start, d_end, e_start, e_end = derive_ranges_from_calendar(
+            REPO_ROOT / "gold" / "data" / "usdm_week_dates.csv"
+        )
+        self.assertEqual(d_start, datetime.date(2020, 1, 1))
+        self.assertEqual(d_end, datetime.date(2022, 6, 28))
+        self.assertEqual((d_end - d_start).days + 1, 910)
+        self.assertEqual(e_start, datetime.date(2019, 10, 23))
+        self.assertEqual(e_end, datetime.date(2022, 6, 29))
+        self.assertEqual((e_end - e_start).days // 7 + 1, 141)
+
+    def test_filter_daily_and_enso_normalize_crlf_to_lf(self):
+        raw_csv = b"year,month,day,ao_index_cdas\r\n2019,12,31,1.0\r\n2020,1,1,2.0\r\n"
+        text, rows = filter_daily(raw_csv, datetime.date(2020, 1, 1), datetime.date(2020, 1, 1))
+        self.assertEqual(rows, 1)
+        self.assertNotIn("\r", text)
+
+        raw_for = (
+            b" Weekly SST data starts week centered on 2Sept1981\r\n\r\n"
+            b"               Nino34\r\n"
+            b" Week             SST SSTA\r\n"
+            b" 16OCT2019       27.0 0.5\r\n"
+            b" 23OCT2019       27.4 0.6\r\n"
+        )
+        text_for, rows_for = filter_enso(raw_for, datetime.date(2019, 10, 23), datetime.date(2019, 10, 23))
+        self.assertEqual(rows_for, 1)
+        self.assertNotIn("\r", text_for)
 
 
 class TestValidationRules(unittest.TestCase):
@@ -35,8 +75,33 @@ class TestValidationRules(unittest.TestCase):
                 "ao": [0.1, -0.2, 0.3, 0.4, -0.5],
             }
         )
-        out = validate_table(df, "date", "D")
+        out = validate_table(
+            df,
+            "date",
+            "D",
+            expected_start=pd.Timestamp("2020-01-01"),
+            expected_end=pd.Timestamp("2020-01-05"),
+            expected_rows=5,
+        )
         self.assertEqual(len(out), 5)
+
+    def test_validate_rejects_truncated_boundaries(self):
+        """A continuous series missing start or end dates must fail boundary verification."""
+        df = pd.DataFrame(
+            {
+                "date": pd.date_range("2020-01-02", periods=4, freq="D"),
+                "ao": [0.1, 0.2, 0.3, 0.4],
+            }
+        )
+        with self.assertRaises(ValueError):
+            validate_table(
+                df,
+                "date",
+                "D",
+                expected_start=pd.Timestamp("2020-01-01"),
+                expected_end=pd.Timestamp("2020-01-05"),
+                expected_rows=5,
+            )
 
     def test_validate_rejects_date_gap(self):
         df = pd.DataFrame(
@@ -76,6 +141,13 @@ class TestValidationRules(unittest.TestCase):
         )
         with self.assertRaises(ValueError):
             validate_table(df_nan, "date", "D")
+
+    def test_silver_expected_bounds_match_report(self):
+        d_s, d_e, d_n, e_s, e_e, e_n = derive_expected_bounds(
+            REPO_ROOT / "gold" / "data" / "usdm_week_dates.csv"
+        )
+        self.assertEqual((d_s, d_e, d_n), (pd.Timestamp("2020-01-01"), pd.Timestamp("2022-06-28"), 910))
+        self.assertEqual((e_s, e_e, e_n), (pd.Timestamp("2019-10-23"), pd.Timestamp("2022-06-29"), 141))
 
 
 class TestEnsoFixedWidthParser(unittest.TestCase):
@@ -137,8 +209,8 @@ class TestEnsoFixedWidthParser(unittest.TestCase):
 
 class TestGoldAggregationLogic(unittest.TestCase):
     def test_tuesday_7day_and_wednesday_enso_rolling(self):
-        # Daily: 2019-12-25 .. 2020-01-14
-        dates = pd.date_range("2019-12-25", "2020-01-14", freq="D")
+        # Daily starts right on 2020-01-01 (no 2019 buffer needed for 7-day window ending 2020-01-07)
+        dates = pd.date_range("2020-01-01", "2020-01-14", freq="D")
         daily = pd.DataFrame(
             {
                 "date": dates,
@@ -147,7 +219,7 @@ class TestGoldAggregationLogic(unittest.TestCase):
                 "pna": np.full(len(dates), -0.5),
             }
         )
-        # ENSO Wednesdays: 13 consecutive Wednesdays ending 2020-01-15
+        # ENSO Wednesdays: 13 consecutive Wednesdays starting 2019-10-23 through 2020-01-15
         weds = pd.date_range("2019-10-23", "2020-01-15", freq="7D")
         ssta_vals = np.arange(1, len(weds) + 1, dtype=float) / 10.0  # 0.1 .. 1.3
         enso = pd.DataFrame(
@@ -161,8 +233,8 @@ class TestGoldAggregationLogic(unittest.TestCase):
         gold = build_gold(daily, enso, weeks)
 
         self.assertEqual(len(gold), 2)
-        # 2020-01-07 is day index 13 (1-based value 14). Trailing 7 days: 8..14 -> mean = 11.0
-        self.assertAlmostEqual(gold.loc[0, "ao"], 11.0)
+        # 2020-01-07 trailing 7 days: 2020-01-01..2020-01-07 -> values 1..7 -> mean = 4.0
+        self.assertAlmostEqual(gold.loc[0, "ao"], 4.0)
         self.assertAlmostEqual(gold.loc[0, "nao"], 1.0)
         self.assertAlmostEqual(gold.loc[0, "pna"], -0.5)
         # 2020-01-07 pairs with Wednesday 2020-01-08 (12th obs -> 1.2)

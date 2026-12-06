@@ -3,20 +3,21 @@
 """
 NOAA Teleconnections Bronze to Silver Pipeline
 ==============================================
-Ingests raw Bronze NOAA/CPC files (AO, NAO, PNA daily CSVs + ENSO Nino 3.4
-weekly fixed-width .for), validates temporal continuity, domain integrity,
-and fixed-width parsing, and writes standardized Snappy Parquet tables plus
-quality reports, schema metadata, and lineage manifests for the Silver Layer.
+Ingests a specific Bronze NOAA/CPC snapshot (AO, NAO, PNA daily CSVs + ENSO
+Nino 3.4 weekly fixed-width .for), validates temporal continuity, boundary
+dates, expected row counts, and domain integrity, and writes standardized
+Snappy Parquet tables plus quality reports, schema metadata, and lineage
+manifests for the Silver Layer.
 
-Architecture:
-    Bronze: bronze/data/ingest_date=YYYY-MM-DD/ (3 CSVs + wksst9120.for + _manifest.json)
-    Silver: silver/data/climate_daily.parquet + silver/data/enso_weekly.parquet
-    Gold  : gold/data/climate_weekly.parquet (and climate_weekly.csv)
+Adjusted scope (aligned with USDM Gold 130-week calendar 2020-01-07..2022-06-28):
+    - climate_daily.parquet : 910 rows, 4 cols (2020-01-01 .. 2022-06-28)
+    - enso_weekly.parquet   : 141 rows, 3 cols (2019-10-23 .. 2022-06-29)
 """
 
 from __future__ import annotations
 
 import argparse
+import csv
 import datetime
 import hashlib
 import json
@@ -56,7 +57,7 @@ DAILY_SPECS: List[Tuple[str, str]] = [
 ]
 ENSO_FILENAME = "wksst9120.for"
 
-# Glued negative SSTA pattern for 3-column sliced Nino 3.4 .for (e.g. ' 14DEC2022       25.7-0.9')
+# Glued negative SSTA pattern for 3-column sliced Nino 3.4 .for (e.g. ' 29JUN2022       26.9-0.6')
 ENSO_NINO34_PATTERN = re.compile(
     r"\s*(\d{2})([A-Z]{3})(\d{4})\s+([+-]?\d+\.\d+)\s*([+-]?\d+\.\d+)\s*"
 )
@@ -68,8 +69,10 @@ ENSO_FULL_WIDTHS = [12, 7, 4, 9, 4, 9, 4, 9, 4]
 class PipelineConfig:
     bronze_root: Path
     silver_root: Path
+    week_dates_csv: Optional[Path] = None
     snapshot_dir: Optional[Path] = None
     overwrite: bool = False
+    check_boundaries: bool = True
 
 
 @dataclass
@@ -77,10 +80,14 @@ class TableQualityMetric:
     table_name: str
     source_files: List[str]
     row_count: int = 0
+    expected_row_count: Optional[int] = None
     start_date: Optional[str] = None
     end_date: Optional[str] = None
+    expected_start_date: Optional[str] = None
+    expected_end_date: Optional[str] = None
     expected_frequency: str = ""
     is_date_continuous: bool = False
+    boundaries_verified: bool = False
     duplicate_dates: int = 0
     null_values: int = 0
     sentinel_values: int = 0
@@ -105,8 +112,55 @@ def find_latest_bronze_dir(bronze_root: Path) -> Path:
     return folders[-1] if folders else bronze_root
 
 
-def validate_table(frame: pd.DataFrame, date_column: str, frequency: str) -> pd.DataFrame:
-    """Reject empty, missing-date, duplicate, gapped, non-finite, or sentinel-valued inputs."""
+def extract_ingest_date(bronze_dir: Path) -> Optional[str]:
+    match = re.match(r"ingest_date=(\d{4}-\d{2}-\d{2})$", bronze_dir.name)
+    return match.group(1) if match else None
+
+
+def derive_expected_bounds(
+    week_dates_csv: Optional[Path],
+) -> Tuple[pd.Timestamp, pd.Timestamp, int, pd.Timestamp, pd.Timestamp, int]:
+    """
+    Compute expected Silver start/end dates and row counts backwards from the
+    USDM Tuesday calendar (default 2020-01-07..2022-06-28 -> 910 daily, 141 ENSO).
+    """
+    first_week = pd.Timestamp("2020-01-07")
+    last_week = pd.Timestamp("2022-06-28")
+
+    if week_dates_csv is not None and week_dates_csv.exists():
+        weeks: List[pd.Timestamp] = []
+        with week_dates_csv.open("r", encoding="utf-8", newline="") as f:
+            for row in csv.DictReader(f):
+                val = (row.get("week_date") or "").strip()
+                if val:
+                    weeks.append(pd.Timestamp(val))
+        if not weeks:
+            raise ValueError(f"Empty USDM calendar: {week_dates_csv}")
+        weeks.sort()
+        first_week, last_week = weeks[0], weeks[-1]
+
+    daily_start = first_week - pd.Timedelta(days=6)
+    daily_end = last_week
+    daily_rows = (daily_end - daily_start).days + 1
+
+    enso_start = first_week + pd.Timedelta(days=1) - pd.Timedelta(days=11 * 7)
+    enso_end = last_week + pd.Timedelta(days=1)
+    enso_rows = (enso_end - enso_start).days // 7 + 1
+    return daily_start, daily_end, daily_rows, enso_start, enso_end, enso_rows
+
+
+def validate_table(
+    frame: pd.DataFrame,
+    date_column: str,
+    frequency: str,
+    expected_start: Optional[pd.Timestamp] = None,
+    expected_end: Optional[pd.Timestamp] = None,
+    expected_rows: Optional[int] = None,
+) -> pd.DataFrame:
+    """
+    Reject empty, missing-date, duplicate, gapped, boundary-truncated,
+    non-finite, or NOAA sentinel-valued (|x| >= 99) inputs.
+    """
     if frame.empty or frame[date_column].isna().any():
         raise ValueError(f"Empty table or invalid dates: {date_column}")
     if frame[date_column].duplicated().any():
@@ -115,13 +169,27 @@ def validate_table(frame: pd.DataFrame, date_column: str, frequency: str) -> pd.
     frame = frame.sort_values(date_column).reset_index(drop=True)
     frame[date_column] = pd.to_datetime(frame[date_column]).astype("datetime64[ns]")
 
-    expected = pd.date_range(
-        frame[date_column].min(),
-        frame[date_column].max(),
-        freq=frequency,
-    ).astype("datetime64[ns]")
+    actual_start = frame[date_column].min()
+    actual_end = frame[date_column].max()
+
+    expected = pd.date_range(actual_start, actual_end, freq=frequency).astype("datetime64[ns]")
     if not pd.DatetimeIndex(frame[date_column]).equals(expected):
         raise ValueError(f"Missing or irregular dates: {date_column}")
+
+    if expected_start is not None and actual_start != pd.Timestamp(expected_start):
+        raise ValueError(
+            f"Unexpected start date for {date_column}: got {actual_start.date()}, "
+            f"expected {pd.Timestamp(expected_start).date()}"
+        )
+    if expected_end is not None and actual_end != pd.Timestamp(expected_end):
+        raise ValueError(
+            f"Unexpected end date for {date_column}: got {actual_end.date()}, "
+            f"expected {pd.Timestamp(expected_end).date()}"
+        )
+    if expected_rows is not None and len(frame) != expected_rows:
+        raise ValueError(
+            f"Unexpected row count for {date_column}: got {len(frame)}, expected {expected_rows}"
+        )
 
     values = frame.drop(columns=date_column).to_numpy(dtype=float)
     if not np.isfinite(values).all() or (np.abs(values) >= 99).any():
@@ -131,7 +199,13 @@ def validate_table(frame: pd.DataFrame, date_column: str, frequency: str) -> pd.
     return frame
 
 
-def read_daily_csv(path: Path, index_name: str) -> pd.DataFrame:
+def read_daily_csv(
+    path: Path,
+    index_name: str,
+    expected_start: Optional[pd.Timestamp] = None,
+    expected_end: Optional[pd.Timestamp] = None,
+    expected_rows: Optional[int] = None,
+) -> pd.DataFrame:
     """Read a single NOAA CPC daily teleconnection CSV into (date, <index_name>)."""
     raw = pd.read_csv(path)
     value_col = f"{index_name}_index_cdas"
@@ -142,10 +216,22 @@ def read_daily_csv(path: Path, index_name: str) -> pd.DataFrame:
         )
     dates = pd.to_datetime(raw[["year", "month", "day"]], errors="raise").astype("datetime64[ns]")
     values = pd.to_numeric(raw[value_col], errors="raise").astype("float64")
-    return validate_table(pd.DataFrame({"date": dates, index_name: values}), "date", "D")
+    return validate_table(
+        pd.DataFrame({"date": dates, index_name: values}),
+        "date",
+        "D",
+        expected_start=expected_start,
+        expected_end=expected_end,
+        expected_rows=expected_rows,
+    )
 
 
-def read_enso_for(path: Path) -> pd.DataFrame:
+def read_enso_for(
+    path: Path,
+    expected_start: Optional[pd.Timestamp] = None,
+    expected_end: Optional[pd.Timestamp] = None,
+    expected_rows: Optional[int] = None,
+) -> pd.DataFrame:
     """
     Parse NOAA weekly Nino 3.4 fixed-width file (.for).
     Supports both:
@@ -187,7 +273,14 @@ def read_enso_for(path: Path) -> pd.DataFrame:
             rows, columns=["source_week_date", "nino34_sst", "nino34_ssta"]
         )
 
-    frame = validate_table(frame, "source_week_date", "7D")
+    frame = validate_table(
+        frame,
+        "source_week_date",
+        "7D",
+        expected_start=expected_start,
+        expected_end=expected_end,
+        expected_rows=expected_rows,
+    )
     if not frame["source_week_date"].dt.dayofweek.eq(2).all():
         raise ValueError("Expected Wednesday ENSO source dates (dayofweek == 2)")
     return frame
@@ -225,25 +318,43 @@ class NOAABronzeToSilverPipeline:
         ]:
             d.mkdir(parents=True, exist_ok=True)
 
-    def _write_schema_metadata(self) -> Path:
+    def _write_schema_metadata(
+        self,
+        bronze_dir: Path,
+        daily_df: pd.DataFrame,
+        enso_df: pd.DataFrame,
+    ) -> Path:
         schema_doc = {
             "layer": "silver",
             "domain": "NOAA CPC Teleconnections",
-            "climatology_baseline": "1991-2020 (for Nino 3.4 SSTA); CDAS standardized daily indices (AO, NAO, PNA)",
+            "source_snapshot": bronze_dir.name,
+            "ingest_date": extract_ingest_date(bronze_dir),
             "tables": {
                 "climate_daily.parquet": {
-                    "granularity": "1 row per calendar day (continuous daily buffer 2019-2022)",
+                    "granularity": (
+                        f"1 row per calendar day ({daily_df['date'].min().date()} .. "
+                        f"{daily_df['date'].max().date()}, {len(daily_df)} rows)"
+                    ),
                     "primary_key": ["date"],
+                    "climatology_note": (
+                        "Provider-standardized CDAS daily indices (dimensionless); "
+                        "the 1991-2020 ENSO SSTA baseline does NOT apply to AO, NAO, or PNA."
+                    ),
                     "columns": [
                         {"name": "date", "dtype": "datetime64[ns]", "unit": "ISO date", "description": "Observation date"},
-                        {"name": "ao", "dtype": "float64", "unit": "standardized index (dimensionless)", "description": "Arctic Oscillation daily index (z1000 CDAS)"},
-                        {"name": "nao", "dtype": "float64", "unit": "standardized index (dimensionless)", "description": "North Atlantic Oscillation daily index (z500 CDAS)"},
-                        {"name": "pna", "dtype": "float64", "unit": "standardized index (dimensionless)", "description": "Pacific/North American daily index (z500 CDAS)"},
+                        {"name": "ao", "dtype": "float64", "unit": "dimensionless", "description": "Arctic Oscillation daily index (CDAS z1000)"},
+                        {"name": "nao", "dtype": "float64", "unit": "dimensionless", "description": "North Atlantic Oscillation daily index (CDAS z500)"},
+                        {"name": "pna", "dtype": "float64", "unit": "dimensionless", "description": "Pacific/North American daily index (CDAS z500)"},
                     ],
                 },
                 "enso_weekly.parquet": {
-                    "granularity": "1 row per NOAA CPC week (Wednesdays, continuous 7D buffer 2019-2022)",
+                    "granularity": (
+                        f"1 row per NOAA CPC Wednesday ({enso_df['source_week_date'].min().date()} .. "
+                        f"{enso_df['source_week_date'].max().date()}, {len(enso_df)} rows; "
+                        "includes 10 late-2019 Wednesdays from 2019-10-23 needed for 12-week enso84)"
+                    ),
                     "primary_key": ["source_week_date"],
+                    "climatology_baseline": "1991-2020 (applies specifically to Nino 3.4 SSTA)",
                     "columns": [
                         {"name": "source_week_date", "dtype": "datetime64[ns]", "unit": "ISO date (Wednesday)", "description": "NOAA CPC weekly centered date"},
                         {"name": "nino34_sst", "dtype": "float64", "unit": "degC", "description": "Nino 3.4 sea surface temperature"},
@@ -253,7 +364,9 @@ class NOAABronzeToSilverPipeline:
             },
         }
         out_path = self.metadata_dir / "schema.json"
-        out_path.write_text(json.dumps(schema_doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        out_path.write_bytes(
+            (json.dumps(schema_doc, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+        )
         return out_path
 
     def run(self) -> Dict[str, Any]:
@@ -268,9 +381,16 @@ class NOAABronzeToSilverPipeline:
             logger.info("Silver Parquet tables already exist. Skipping (use --overwrite to rebuild).")
             return {
                 "status": "SKIPPED_EXISTING",
-                "bronze_snapshot": str(bronze_dir),
+                "bronze_snapshot": bronze_dir.name,
                 "outputs": [str(daily_out), str(enso_out)],
             }
+
+        if self.config.check_boundaries:
+            d_start, d_end, d_rows, e_start, e_end, e_rows = derive_expected_bounds(
+                self.config.week_dates_csv
+            )
+        else:
+            d_start = d_end = d_rows = e_start = e_end = e_rows = None
 
         # 1. Build climate_daily
         daily_df: Optional[pd.DataFrame] = None
@@ -278,14 +398,27 @@ class NOAABronzeToSilverPipeline:
         for idx_name, fname in DAILY_SPECS:
             fpath = bronze_dir / fname
             daily_source_paths.append(fpath)
-            part = read_daily_csv(fpath, idx_name)
+            part = read_daily_csv(
+                fpath,
+                idx_name,
+                expected_start=d_start,
+                expected_end=d_end,
+                expected_rows=d_rows,
+            )
             daily_df = (
                 part
                 if daily_df is None
                 else daily_df.merge(part, on="date", how="outer", validate="one_to_one")
             )
         assert daily_df is not None
-        daily_df = validate_table(daily_df, "date", "D")
+        daily_df = validate_table(
+            daily_df,
+            "date",
+            "D",
+            expected_start=d_start,
+            expected_end=d_end,
+            expected_rows=d_rows,
+        )
         daily_df.to_parquet(daily_out, engine="pyarrow", compression="snappy", index=False)
         logger.info(
             f"Wrote {daily_out.name}: {len(daily_df)} rows "
@@ -294,38 +427,53 @@ class NOAABronzeToSilverPipeline:
 
         # 2. Build enso_weekly
         enso_path = bronze_dir / ENSO_FILENAME
-        enso_df = read_enso_for(enso_path)
+        enso_df = read_enso_for(
+            enso_path,
+            expected_start=e_start,
+            expected_end=e_end,
+            expected_rows=e_rows,
+        )
         enso_df.to_parquet(enso_out, engine="pyarrow", compression="snappy", index=False)
         logger.info(
             f"Wrote {enso_out.name}: {len(enso_df)} rows "
             f"({enso_df['source_week_date'].min().date()} .. {enso_df['source_week_date'].max().date()})"
         )
 
-        # 3. Quality metrics
+        # 3. Quality metrics (computed strictly on the adjusted Silver scope)
         daily_metric = TableQualityMetric(
             table_name="climate_daily",
             source_files=[p.name for p in daily_source_paths],
             row_count=len(daily_df),
+            expected_row_count=d_rows,
             start_date=str(daily_df["date"].min().date()),
             end_date=str(daily_df["date"].max().date()),
+            expected_start_date=str(d_start.date()) if d_start is not None else None,
+            expected_end_date=str(d_end.date()) if d_end is not None else None,
             expected_frequency="D",
             is_date_continuous=True,
+            boundaries_verified=bool(self.config.check_boundaries),
             duplicate_dates=int(daily_df["date"].duplicated().sum()),
             null_values=int(daily_df.isna().sum().sum()),
             sentinel_values=int((np.abs(daily_df[["ao", "nao", "pna"]].to_numpy()) >= 99).sum()),
             status="SUCCESS",
             column_stats=compute_column_stats(daily_df, ["ao", "nao", "pna"]),
-            notes=["Retains full 2019-2022 buffer to support Gold rolling aggregations without boundary NaNs."],
+            notes=[
+                "Adjusted scope 2020-01-01..2022-06-28 (910 continuous days): no 2019 buffer needed for 7-day AO/NAO/PNA windows."
+            ],
         )
 
         enso_metric = TableQualityMetric(
             table_name="enso_weekly",
             source_files=[enso_path.name],
             row_count=len(enso_df),
+            expected_row_count=e_rows,
             start_date=str(enso_df["source_week_date"].min().date()),
             end_date=str(enso_df["source_week_date"].max().date()),
+            expected_start_date=str(e_start.date()) if e_start is not None else None,
+            expected_end_date=str(e_end.date()) if e_end is not None else None,
             expected_frequency="7D (Wednesday)",
             is_date_continuous=True,
+            boundaries_verified=bool(self.config.check_boundaries),
             duplicate_dates=int(enso_df["source_week_date"].duplicated().sum()),
             null_values=int(enso_df.isna().sum().sum()),
             sentinel_values=int((np.abs(enso_df[["nino34_sst", "nino34_ssta"]].to_numpy()) >= 99).sum()),
@@ -333,33 +481,37 @@ class NOAABronzeToSilverPipeline:
             column_stats=compute_column_stats(enso_df, ["nino34_sst", "nino34_ssta"]),
             notes=[
                 "All source_week_date values verified as Wednesday (dayofweek == 2).",
-                "Retains 2019 buffer required for 12-week trailing enso84 starting 2020-01-07.",
+                "Retains exact 10 late-2019 Wednesdays starting 2019-10-23 needed for 12-week enso84 on 2020-01-07 (141 weeks total through 2022-06-29).",
             ],
         )
 
         metrics = [daily_metric, enso_metric]
         run_ts = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        ingest_date = extract_ingest_date(bronze_dir)
         summary = {
             "execution_time_utc": run_ts,
             "elapsed_seconds": round((datetime.datetime.now() - start_time).total_seconds(), 4),
             "bronze_snapshot": bronze_dir.name,
+            "ingest_date": ingest_date,
             "tables_processed": len(metrics),
             "successful_tables": sum(1 for m in metrics if m.status == "SUCCESS"),
             "total_daily_rows": daily_metric.row_count,
             "total_enso_weekly_rows": enso_metric.row_count,
+            "boundaries_verified": bool(self.config.check_boundaries),
             "total_null_values": daily_metric.null_values + enso_metric.null_values,
             "total_sentinel_values": daily_metric.sentinel_values + enso_metric.sentinel_values,
         }
 
         quality_json = self.quality_reports_dir / "quality_report.json"
-        quality_json.write_text(
-            json.dumps(
-                {"summary": summary, "tables": [asdict(m) for m in metrics]},
-                indent=2,
-                ensure_ascii=False,
-            )
-            + "\n",
-            encoding="utf-8",
+        quality_json.write_bytes(
+            (
+                json.dumps(
+                    {"summary": summary, "tables": [asdict(m) for m in metrics]},
+                    indent=2,
+                    ensure_ascii=False,
+                )
+                + "\n"
+            ).encode("utf-8")
         )
 
         csv_rows = []
@@ -370,14 +522,15 @@ class NOAABronzeToSilverPipeline:
             row["column_stats"] = json.dumps(m.column_stats)
             csv_rows.append(row)
         quality_csv = self.quality_reports_dir / "quality_report.csv"
-        pd.DataFrame(csv_rows).to_csv(quality_csv, index=False)
+        pd.DataFrame(csv_rows).to_csv(quality_csv, index=False, lineterminator="\n")
 
         # 4. Lineage manifest
         manifest_data = {
             "pipeline_name": "NOAA_Bronze_To_Silver",
-            "pipeline_version": "1.0.0",
+            "pipeline_version": "1.1.0",
             "run_timestamp": run_ts,
             "bronze_snapshot": bronze_dir.name,
+            "ingest_date": ingest_date,
             "inputs": [
                 {
                     "file": p.name,
@@ -406,13 +559,12 @@ class NOAABronzeToSilverPipeline:
             ],
         }
         manifest_json = self.manifests_dir / "manifest.json"
-        manifest_json.write_text(
-            json.dumps(manifest_data, indent=2, ensure_ascii=False) + "\n",
-            encoding="utf-8",
+        manifest_json.write_bytes(
+            (json.dumps(manifest_data, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
         )
 
         # 5. Schema metadata
-        self._write_schema_metadata()
+        self._write_schema_metadata(bronze_dir, daily_df, enso_df)
 
         logger.info("=" * 64)
         logger.info(
@@ -440,13 +592,24 @@ def parse_arguments() -> argparse.Namespace:
         "--snapshot-dir",
         type=Path,
         default=None,
-        help="Optional explicit Bronze snapshot directory (overrides latest discovery).",
+        help="Explicit Bronze snapshot directory (recommended for deterministic reproducibility).",
     )
     parser.add_argument(
         "--silver-root",
         type=Path,
         default=repo_root / "silver" / "data",
         help="Path to output Silver data directory.",
+    )
+    parser.add_argument(
+        "--week-dates-csv",
+        type=Path,
+        default=repo_root / "gold" / "data" / "usdm_week_dates.csv",
+        help="Target USDM Tuesday calendar used to verify expected Silver start/end dates & row counts.",
+    )
+    parser.add_argument(
+        "--skip-boundary-check",
+        action="store_true",
+        help="Skip strict expected start/end/row-count boundary check (e.g. for custom full-history snapshots).",
     )
     parser.add_argument(
         "--overwrite",
@@ -469,8 +632,10 @@ def main() -> None:
     config = PipelineConfig(
         bronze_root=args.bronze_root,
         silver_root=args.silver_root,
+        week_dates_csv=args.week_dates_csv,
         snapshot_dir=args.snapshot_dir,
         overwrite=args.overwrite,
+        check_boundaries=not args.skip_boundary_check,
     )
     pipeline = NOAABronzeToSilverPipeline(config)
     pipeline.run()

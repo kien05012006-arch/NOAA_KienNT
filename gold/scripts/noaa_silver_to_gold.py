@@ -15,7 +15,7 @@ Builds one curated ML-ready NOAA Gold row per USDM week (130 Tuesdays from
 Strict completeness: incomplete averaging windows raise ValueError instead of
 computing partial averages (unlike R's na.rm=TRUE).
 
-Outputs:
+Outputs (LF-normalized text/CSV + Snappy Parquet):
   - gold/data/climate_weekly.parquet
   - gold/data/climate_weekly.csv
   - gold/data/validation.txt
@@ -34,7 +34,6 @@ import logging
 import platform
 import sys
 from pathlib import Path
-from typing import Optional
 
 import numpy as np
 import pandas as pd
@@ -163,7 +162,13 @@ def build_weekly_lineage(weeks: pd.DatetimeIndex) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def write_validation_report(gold: pd.DataFrame, out_path: Path, calendar_source: str) -> None:
+def write_validation_report(
+    gold: pd.DataFrame,
+    daily: pd.DataFrame,
+    enso: pd.DataFrame,
+    out_path: Path,
+    calendar_source: str,
+) -> None:
     """Write gold/data/validation.txt mirroring USDM Gold validation report style."""
     weeks = gold["week_date"]
     value_cols = ["ao", "nao", "pna", "enso", "enso14", "enso28", "enso84"]
@@ -171,17 +176,18 @@ def write_validation_report(gold: pd.DataFrame, out_path: Path, calendar_source:
 
     lines = [
         f"Weeks: {len(gold)}; range: {weeks.min().strftime('%Y-%m-%d')} - {weeks.max().strftime('%Y-%m-%d')}",
-        f"Columns ({len(gold.columns)}): {', '.join(gold.columns)}",
+        f"Columns ({len(gold.columns)}): {', '.join(gold.columns)} ({len(gold) * len(value_cols)} numeric cells)",
+        f"Silver inputs: climate_daily = {len(daily)} rows ({pd.Timestamp(daily['date'].min()).date()} .. {pd.Timestamp(daily['date'].max()).date()}); enso_weekly = {len(enso)} rows ({pd.Timestamp(enso['source_week_date'].min()).date()} .. {pd.Timestamp(enso['source_week_date'].max()).date()})",
         f"USDM calendar source: {calendar_source}",
         f"All Tuesdays: {bool((weeks.dt.dayofweek == 1).all())}; Duplicate weeks: {int(weeks.duplicated().sum())}; Null cells: {int(gold.isna().sum().sum())}",
-        "Aggregation rules: AO/NAO/PNA = 7-day rolling mean ending on USDM Tuesday (inclusive); ENSO = Nino 3.4 SSTA (1991-2020 base) dated next Wednesday (Tuesday + 1d); enso14/28/84 = trailing 2/4/12-week SSTA means.",
+        "Aggregation rules: AO/NAO/PNA = 7-day rolling mean ending on USDM Tuesday (inclusive, [t-6, t]); ENSO = Nino 3.4 SSTA (degC, 1991-2020 base) dated next Wednesday (t + 1d); enso14/28/84 = trailing 2/4/12-week SSTA means.",
         "Retrospective alignment note: matches TeleconnectionsForDryad.R (Erhardt et al., 2024); Silver inputs remain unchanged.",
         "",
         "Summary Statistics:",
         stats.to_string(),
         "",
     ]
-    out_path.write_text("\n".join(lines), encoding="utf-8")
+    out_path.write_bytes(("\n".join(lines)).encode("utf-8"))
 
 
 def write_input_manifest(
@@ -192,7 +198,11 @@ def write_input_manifest(
 ) -> None:
     manifest_path.parent.mkdir(parents=True, exist_ok=True)
     with manifest_path.open("w", encoding="utf-8", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=["role", "filename", "relative_path", "size_bytes", "sha256"])
+        writer = csv.DictWriter(
+            f,
+            fieldnames=["role", "filename", "relative_path", "size_bytes", "sha256"],
+            lineterminator="\n",
+        )
         writer.writeheader()
         for role, p in [
             ("silver_daily", daily_path),
@@ -224,7 +234,7 @@ def write_environment_info(env_path: Path) -> None:
         f"pyarrow       : {pa.__version__}",
         "",
     ]
-    env_path.write_text("\n".join(info), encoding="utf-8")
+    env_path.write_bytes(("\n".join(info)).encode("utf-8"))
 
 
 def parse_args() -> argparse.Namespace:
@@ -294,16 +304,18 @@ def main() -> None:
     comparison_dir.mkdir(parents=True, exist_ok=True)
 
     gold.to_parquet(parquet_out, engine="pyarrow", compression="snappy", index=False)
-    gold.to_csv(csv_out, index=False, date_format="%Y-%m-%d")
+    gold.to_csv(csv_out, index=False, date_format="%Y-%m-%d", lineterminator="\n")
 
     if from_usdm:
         args.week_dates_csv.parent.mkdir(parents=True, exist_ok=True)
-        gold[["week_date"]].to_csv(args.week_dates_csv, index=False, date_format="%Y-%m-%d")
+        gold[["week_date"]].to_csv(
+            args.week_dates_csv, index=False, date_format="%Y-%m-%d", lineterminator="\n"
+        )
 
     lineage_df = build_weekly_lineage(weeks)
-    lineage_df.to_csv(comparison_dir / "weekly_lineage.csv", index=False)
+    lineage_df.to_csv(comparison_dir / "weekly_lineage.csv", index=False, lineterminator="\n")
 
-    write_validation_report(gold, args.gold_root / "validation.txt", calendar_source)
+    write_validation_report(gold, daily, enso, args.gold_root / "validation.txt", calendar_source)
 
     scripts_dir = Path(__file__).resolve().parent
     write_input_manifest(scripts_dir / "input_manifest.csv", daily_path, enso_path, calendar_file_used)

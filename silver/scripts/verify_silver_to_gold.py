@@ -4,11 +4,13 @@
 Verification Script: Silver-to-Gold Concordance & USDM Alignment Verifier
 =========================================================================
 Independently recomputes weekly NOAA Gold features from Silver Parquet tables
-and verifies 100% numeric & temporal concordance against Gold climate_weekly
-outputs (Parquet + CSV) and the 130-week USDM Tuesday reference calendar.
+and verifies 100% numeric, schema, column-order, & temporal concordance against
+Gold climate_weekly outputs (Parquet + CSV) and the 130-week USDM Tuesday
+reference calendar.
 
-Also supports inspecting specific weeks (default: first, mid, last USDM weeks)
-and exporting gold/data/comparison_reports/verification_summary.json.
+Also verifies adjusted Silver boundaries (910 daily rows 2020-01-01..2022-06-28;
+141 ENSO Wednesdays 2019-10-23..2022-06-29) and exports
+gold/data/comparison_reports/verification_summary.json.
 """
 
 from __future__ import annotations
@@ -36,6 +38,7 @@ logging.basicConfig(
 logger = logging.getLogger("NOAA_SilverToGoldVerifier")
 
 VALUE_COLUMNS = ["ao", "nao", "pna", "enso", "enso14", "enso28", "enso84"]
+EXPECTED_GOLD_COLUMNS = ["week_date", *VALUE_COLUMNS]
 
 
 def resolve_repo_root() -> Path:
@@ -107,9 +110,29 @@ def verify(
         pd.to_datetime(pd.read_csv(week_dates_path)["week_date"], format="%Y-%m-%d")
     ).astype("datetime64[ns]")
 
+    # Verify adjusted Silver bounds derived from ref_weeks
+    exp_daily_start = ref_weeks.min() - pd.Timedelta(days=6)
+    exp_daily_end = ref_weeks.max()
+    exp_daily_rows = (exp_daily_end - exp_daily_start).days + 1
+    exp_enso_start = ref_weeks.min() + pd.Timedelta(days=1) - pd.Timedelta(days=11 * 7)
+    exp_enso_end = ref_weeks.max() + pd.Timedelta(days=1)
+    exp_enso_rows = (exp_enso_end - exp_enso_start).days // 7 + 1
+
+    silver_daily_scope_ok = bool(
+        len(daily) == exp_daily_rows
+        and pd.Timestamp(daily["date"].min()) == exp_daily_start
+        and pd.Timestamp(daily["date"].max()) == exp_daily_end
+    )
+    silver_enso_scope_ok = bool(
+        len(enso) == exp_enso_rows
+        and pd.Timestamp(enso["source_week_date"].min()) == exp_enso_start
+        and pd.Timestamp(enso["source_week_date"].max()) == exp_enso_end
+    )
+
     recomputed = recompute_from_silver(daily, enso, ref_weeks)
 
-    # 1. Parquet comparison
+    # 1. Parquet comparison (schema order + calendar + values)
+    column_order_ok = list(gold_pq.columns) == EXPECTED_GOLD_COLUMNS
     calendar_match = pd.DatetimeIndex(gold_pq["week_date"]).equals(ref_weeks)
     all_tuesdays = bool((gold_pq["week_date"].dt.dayofweek == 1).all())
     null_count = int(gold_pq.isna().sum().sum())
@@ -126,14 +149,15 @@ def verify(
     matched_cells = sum(exact_matches_per_col.values())
     concordance_pct = round(matched_cells / total_cells * 100.0, 4)
 
-    # 2. CSV parity check if climate_weekly.csv exists
+    # 2. CSV value & schema parity check (distinct from raw byte equality)
     csv_path = gold_root / "climate_weekly.csv"
     csv_parity = None
     if csv_path.exists():
         gold_csv = pd.read_csv(csv_path)
         gold_csv["week_date"] = pd.to_datetime(gold_csv["week_date"]).astype("datetime64[ns]")
         csv_parity = bool(
-            pd.DatetimeIndex(gold_csv["week_date"]).equals(pd.DatetimeIndex(gold_pq["week_date"]))
+            list(gold_csv.columns) == list(gold_pq.columns)
+            and pd.DatetimeIndex(gold_csv["week_date"]).equals(pd.DatetimeIndex(gold_pq["week_date"]))
             and all(
                 np.allclose(gold_csv[c].to_numpy(dtype=float), gold_pq[c].to_numpy(dtype=float), atol=1e-12)
                 for c in VALUE_COLUMNS
@@ -176,7 +200,10 @@ def verify(
         )
 
     passed = (
-        calendar_match
+        silver_daily_scope_ok
+        and silver_enso_scope_ok
+        and column_order_ok
+        and calendar_match
         and all_tuesdays
         and null_count == 0
         and dup_count == 0
@@ -188,8 +215,15 @@ def verify(
     summary = {
         "verified_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "status": "PASS" if passed else "FAIL",
+        "silver_daily_rows": len(daily),
+        "silver_daily_range": f"{pd.Timestamp(daily['date'].min()).date()} .. {pd.Timestamp(daily['date'].max()).date()}",
+        "silver_daily_scope_match": silver_daily_scope_ok,
+        "silver_enso_rows": len(enso),
+        "silver_enso_range": f"{pd.Timestamp(enso['source_week_date'].min()).date()} .. {pd.Timestamp(enso['source_week_date'].max()).date()}",
+        "silver_enso_scope_match": silver_enso_scope_ok,
         "weeks_evaluated": len(ref_weeks),
         "week_range": f"{ref_weeks.min().date()} .. {ref_weeks.max().date()}",
+        "column_order_match": column_order_ok,
         "calendar_match_usdm_week_dates": calendar_match,
         "calendar_match_usdmfinal_csv": usdm_csv_match,
         "all_tuesdays": all_tuesdays,
@@ -206,7 +240,9 @@ def verify(
     report_dir = gold_root / "comparison_reports"
     report_dir.mkdir(parents=True, exist_ok=True)
     report_path = report_dir / "verification_summary.json"
-    report_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    report_path.write_bytes(
+        (json.dumps(summary, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    )
     logger.info(f"Verification summary saved to: {report_path}")
     return summary
 
@@ -245,6 +281,8 @@ def main() -> None:
     summary = verify(args.silver_root, args.gold_root, args.weeks, args.usdm_csv)
     print("\n=== Silver -> Gold Verification Summary ===")
     print(f"  Status                 : {summary['status']}")
+    print(f"  Silver daily           : {summary['silver_daily_rows']} rows ({summary['silver_daily_range']}) -> {'OK' if summary['silver_daily_scope_match'] else 'MISMATCH'}")
+    print(f"  Silver ENSO            : {summary['silver_enso_rows']} rows ({summary['silver_enso_range']}) -> {'OK' if summary['silver_enso_scope_match'] else 'MISMATCH'}")
     print(f"  Weeks evaluated        : {summary['weeks_evaluated']} ({summary['week_range']})")
     print(f"  Concordance            : {summary['exact_matched_cells']}/{summary['total_numeric_cells']} ({summary['concordance_percentage']}%)")
     print(f"  Parquet/CSV parity     : {summary['parquet_csv_parity']}")

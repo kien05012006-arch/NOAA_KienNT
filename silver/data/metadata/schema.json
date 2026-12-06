@@ -1,13 +1,15 @@
 {
   "layer": "silver",
   "domain": "NOAA CPC Teleconnections",
-  "climatology_baseline": "1991-2020 (for Nino 3.4 SSTA); CDAS standardized daily indices (AO, NAO, PNA)",
+  "source_snapshot": "ingest_date=2026-10-17",
+  "ingest_date": "2026-10-17",
   "tables": {
     "climate_daily.parquet": {
-      "granularity": "1 row per calendar day (continuous daily buffer 2019-2022)",
+      "granularity": "1 row per calendar day (2020-01-01 .. 2022-06-28, 910 rows)",
       "primary_key": [
         "date"
       ],
+      "climatology_note": "Provider-standardized CDAS daily indices (dimensionless); the 1991-2020 ENSO SSTA baseline does NOT apply to AO, NAO, or PNA.",
       "columns": [
         {
           "name": "date",
@@ -18,28 +20,29 @@
         {
           "name": "ao",
           "dtype": "float64",
-          "unit": "standardized index (dimensionless)",
-          "description": "Arctic Oscillation daily index (z1000 CDAS)"
+          "unit": "dimensionless",
+          "description": "Arctic Oscillation daily index (CDAS z1000)"
         },
         {
           "name": "nao",
           "dtype": "float64",
-          "unit": "standardized index (dimensionless)",
-          "description": "North Atlantic Oscillation daily index (z500 CDAS)"
+          "unit": "dimensionless",
+          "description": "North Atlantic Oscillation daily index (CDAS z500)"
         },
         {
           "name": "pna",
           "dtype": "float64",
-          "unit": "standardized index (dimensionless)",
-          "description": "Pacific/North American daily index (z500 CDAS)"
+          "unit": "dimensionless",
+          "description": "Pacific/North American daily index (CDAS z500)"
         }
       ]
     },
     "enso_weekly.parquet": {
-      "granularity": "1 row per NOAA CPC week (Wednesdays, continuous 7D buffer 2019-2022)",
+      "granularity": "1 row per NOAA CPC Wednesday (2019-10-23 .. 2022-06-29, 141 rows; includes 10 late-2019 Wednesdays from 2019-10-23 needed for 12-week enso84)",
       "primary_key": [
         "source_week_date"
       ],
+      "climatology_baseline": "1991-2020 (applies specifically to Nino 3.4 SSTA)",
       "columns": [
         {
           "name": "source_week_date",

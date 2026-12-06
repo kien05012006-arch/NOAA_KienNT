@@ -1,12 +1,14 @@
 {
   "summary": {
-    "execution_time_utc": "2026-11-22T15:16:47.312357+00:00",
-    "elapsed_seconds": 0.0726,
+    "execution_time_utc": "2026-12-06T16:57:52.645084+00:00",
+    "elapsed_seconds": 0.1973,
     "bronze_snapshot": "ingest_date=2026-10-17",
+    "ingest_date": "2026-10-17",
     "tables_processed": 2,
     "successful_tables": 2,
-    "total_daily_rows": 1461,
-    "total_enso_weekly_rows": 209,
+    "total_daily_rows": 910,
+    "total_enso_weekly_rows": 141,
+    "boundaries_verified": true,
     "total_null_values": 0,
     "total_sentinel_values": 0
   },
@@ -18,11 +20,15 @@
         "norm.daily.nao.cdas.z500.19500101_current.csv",
         "norm.daily.pna.cdas.z500.19500101_current.csv"
       ],
-      "row_count": 1461,
-      "start_date": "2019-01-01",
-      "end_date": "2022-12-31",
+      "row_count": 910,
+      "expected_row_count": 910,
+      "start_date": "2020-01-01",
+      "end_date": "2022-06-28",
+      "expected_start_date": "2020-01-01",
+      "expected_end_date": "2022-06-28",
       "expected_frequency": "D",
       "is_date_continuous": true,
+      "boundaries_verified": true,
       "duplicate_dates": 0,
       "null_values": 0,
       "sentinel_values": 0,
@@ -31,24 +37,24 @@
         "ao": {
           "min": -5.285021,
           "max": 6.073015,
-          "mean": 0.161283,
-          "std": 1.589472
+          "mean": 0.375065,
+          "std": 1.646905
         },
         "nao": {
           "min": -1.95174,
           "max": 2.190778,
-          "mean": 0.01158,
-          "std": 0.777403
+          "mean": 0.076021,
+          "std": 0.764167
         },
         "pna": {
           "min": -2.083555,
           "max": 3.085629,
-          "mean": 0.079431,
-          "std": 0.822132
+          "mean": 0.060601,
+          "std": 0.847585
         }
       },
       "notes": [
-        "Retains full 2019-2022 buffer to support Gold rolling aggregations without boundary NaNs."
+        "Adjusted scope 2020-01-01..2022-06-28 (910 continuous days): no 2019 buffer needed for 7-day AO/NAO/PNA windows."
       ]
     },
     {
@@ -56,11 +62,15 @@
       "source_files": [
         "wksst9120.for"
       ],
-      "row_count": 209,
-      "start_date": "2019-01-02",
-      "end_date": "2022-12-28",
+      "row_count": 141,
+      "expected_row_count": 141,
+      "start_date": "2019-10-23",
+      "end_date": "2022-06-29",
+      "expected_start_date": "2019-10-23",
+      "expected_end_date": "2022-06-29",
       "expected_frequency": "7D (Wednesday)",
       "is_date_continuous": true,
+      "boundaries_verified": true,
       "duplicate_dates": 0,
       "null_values": 0,
       "sentinel_values": 0,
@@ -68,20 +78,20 @@
       "column_stats": {
         "nino34_sst": {
           "min": 25.0,
-          "max": 28.7,
-          "mean": 26.744976,
-          "std": 0.88306
+          "max": 28.3,
+          "mean": 26.612766,
+          "std": 0.769773
         },
         "nino34_ssta": {
           "min": -1.7,
-          "max": 1.1,
-          "mean": -0.291866,
-          "std": 0.662513
+          "max": 0.6,
+          "mean": -0.441844,
+          "std": 0.558078
         }
       },
       "notes": [
         "All source_week_date values verified as Wednesday (dayofweek == 2).",
-        "Retains 2019 buffer required for 12-week trailing enso84 starting 2020-01-07."
+        "Retains exact 10 late-2019 Wednesdays starting 2019-10-23 needed for 12-week enso84 on 2020-01-07 (141 weeks total through 2022-06-29)."
       ]
     }
   ]

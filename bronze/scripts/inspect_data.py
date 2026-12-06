@@ -3,9 +3,9 @@
 """
 NOAA CPC Bronze Data Inspector
 ==============================
-Verifies downloaded Bronze snapshot integrity (SHA-256 checksums against
-_manifest.json), checks file structure, row counts, and date spans, and prints
-a concise inspection report.
+Verifies downloaded Bronze snapshot integrity (SHA-256 checksums, byte size,
+LF line-ending consistency, file structure, row counts, and date spans against
+_manifest.json) and prints a concise inspection report.
 """
 
 from __future__ import annotations
@@ -56,6 +56,7 @@ def inspect_snapshot(snapshot_dir: Path) -> bool:
 
     all_ok = True
     total_bytes = 0
+    total_rows = 0
 
     for entry in manifest:
         fname = str(entry["file"])
@@ -70,26 +71,41 @@ def inspect_snapshot(snapshot_dir: Path) -> bool:
             all_ok = False
             continue
 
-        size_bytes = fpath.stat().st_size
+        raw_bytes = fpath.read_bytes()
+        size_bytes = len(raw_bytes)
         total_bytes += size_bytes
-        actual_sha = sha256_file(fpath)
+        has_crlf = b"\r\n" in raw_bytes
+        line_ending_actual = "CRLF" if has_crlf else "LF"
+        expected_le = entry.get("line_ending")
+        le_ok = expected_le in (None, "upstream_raw", line_ending_actual)
+        if not le_ok:
+            all_ok = False
+
+        actual_sha = hashlib.sha256(raw_bytes).hexdigest()
         expected_sha = str(entry.get("saved_sha256", ""))
         sha_match = actual_sha == expected_sha
         if not sha_match:
             all_ok = False
 
-        lines = fpath.read_text(encoding="utf-8").splitlines()
+        expected_size = entry.get("saved_size_bytes")
+        size_ok = expected_size is None or size_bytes == int(expected_size)
+        if not size_ok:
+            all_ok = False
+
+        lines = raw_bytes.decode("utf-8").splitlines()
         is_for = fname.endswith(".for")
         header_lines = 4 if is_for else 1
         data_lines = [ln for ln in lines[header_lines:] if ln.strip()]
+        total_rows += len(data_lines)
         expected_rows = entry.get("rows_kept")
         rows_match = expected_rows is None or len(data_lines) == int(expected_rows)
         if not rows_match:
             all_ok = False
 
         print(
-            f"Size       : {size_bytes:,} bytes | Rows: {len(data_lines)} "
-            f"(expected: {expected_rows}) -> {'OK' if rows_match else 'MISMATCH'}"
+            f"Size       : {size_bytes:,} bytes ({'OK' if size_ok else 'MISMATCH'}) | "
+            f"LineEnding: {line_ending_actual} ({'OK' if le_ok else 'MISMATCH'}) | "
+            f"Rows: {len(data_lines)} (expected: {expected_rows}) -> {'OK' if rows_match else 'MISMATCH'}"
         )
         print(f"SHA-256    : {'VERIFIED' if sha_match else 'FAILED'} ({actual_sha[:16]}...)")
         print("Sample     :")
@@ -99,7 +115,8 @@ def inspect_snapshot(snapshot_dir: Path) -> bool:
             print(f"  ... last: {data_lines[-1]}")
 
     print("=" * 68)
-    print(f"Tổng dung lượng lưu trữ: {total_bytes / 1024:.2f} KB")
+    print(f"Tổng bản ghi giữ lại   : {total_rows:,} dòng (4 nguồn)")
+    print(f"Tổng dung lượng lưu trữ: {total_bytes / 1024:.2f} KB ({total_bytes:,} bytes)")
     manifest_csv = snapshot_dir.parent / "manifest_download.csv"
     if manifest_csv.exists():
         print(f"Tệp nhật ký tải        : {manifest_csv.name} ({manifest_csv.stat().st_size / 1024:.2f} KB)")
